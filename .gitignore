@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+coverage/
+*.tsbuildinfo
+
+# Secrets & sessions
+.env
+.env.*
+*.session
+.telegram-session
+
+# Runtime / OS / editor
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+.agents/
+tmp/

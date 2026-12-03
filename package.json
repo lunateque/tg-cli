@@ -1,0 +1,56 @@
+{
+  "name": "tg-cli",
+  "version": "0.1.0",
+  "description": "Minimal Telegram userbot CLI backed by a persistent local MTProto daemon",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "tg": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "telegram",
+    "cli",
+    "mtproto",
+    "gramjs",
+    "userbot",
+    "daemon",
+    "ipc",
+    "ai-agents"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc && node -e \"try { require('node:fs').chmodSync('dist/cli.js', 0o755); } catch {}\"",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "lint": "biome check src test",
+    "lint:fix": "biome check --write src test",
+    "test": "tsx --test \"test/**/*.test.ts\"",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm run build && npm test"
+  },
+  "dependencies": {
+    "big-integer": "^1.6.52",
+    "telegram": "^2.26.22"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}

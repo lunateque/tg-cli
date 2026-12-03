@@ -2,16 +2,18 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { type Socket, createConnection } from "node:net";
 import { dirname } from "node:path";
+import type { Readable } from "node:stream";
 import { AppError, ExitCode, fromSerializedError } from "./errors.js";
-import type {
-  DaemonStateFile,
-  IpcRequest,
-  IpcResponse,
-  RpcMethod,
-  RpcMethodMap,
+import {
+  type DaemonStateFile,
+  type IpcRequest,
+  type IpcResponse,
+  MAX_IPC_LINE_BYTES,
+  type RpcMethod,
+  type RpcMethodMap,
 } from "./protocol.js";
 
-export const MAX_IPC_LINE_BYTES = 16 * 1024 * 1024; // 16 MB
+export { MAX_IPC_LINE_BYTES };
 
 export function isNamedPipe(socketPath: string): boolean {
   return socketPath.startsWith("\\\\.\\pipe\\") || socketPath.startsWith("//./pipe/");
@@ -109,16 +111,17 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 export function readNdjsonLines(
-  socket: Socket,
+  stream: Readable,
   onLine: (line: string) => void,
   onOverflow: () => void,
+  maxLineBytes: number = MAX_IPC_LINE_BYTES,
 ): void {
   let buffer = "";
-  socket.setEncoding("utf8");
+  stream.setEncoding("utf8");
 
-  socket.on("data", (chunk: string) => {
+  stream.on("data", (chunk: string) => {
     buffer += chunk;
-    if (Buffer.byteLength(buffer, "utf8") > MAX_IPC_LINE_BYTES) {
+    if (Buffer.byteLength(buffer, "utf8") > maxLineBytes) {
       buffer = "";
       onOverflow();
       return;

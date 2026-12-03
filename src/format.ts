@@ -171,14 +171,20 @@ Commands:
   daemon        Manage the local daemon (start | stop | status)
 
 Global Options:
-  --json        Output machine-readable JSON (errors as JSON on stderr)
-  -h, --help    Show help for tg or a specific command
-  -v, --version Show version
+  --json              Output machine-readable JSON (errors as JSON on stderr)
+  --socket <path>     Connect directly to an external daemon socket/pipe (no auto-start)
+  --token <token>     IPC auth token for external daemon (falls back to TG_DAEMON_TOKEN)
+  --no-autostart      Attach to an already running daemon without auto-spawning
+  -h, --help          Show help for tg or a specific command
+  -v, --version       Show version
 
 Environment Variables:
-  TELEGRAM_API_ID         Telegram API ID (required)
-  TELEGRAM_API_HASH       Telegram API hash (required)
+  TELEGRAM_API_ID         Telegram API ID (required for managed daemon & login)
+  TELEGRAM_API_HASH       Telegram API hash (required for managed daemon & login)
   TELEGRAM_SESSION_PATH   Path to GramJS StringSession file (default: ~/.tg/session)
+  TG_SOCKET_PATH          IPC socket/pipe path override (required in external daemon mode)
+  TG_DAEMON_TOKEN         IPC auth token for external daemon (enables attach-only mode)
+  TG_EXTERNAL_DAEMON      Set to "1" or "true" to attach to an external daemon without auto-start
   TG_IDLE_TIMEOUT_MS      Daemon idle auto-shutdown timeout in ms (default: 600000)
   TG_CONNECT_TIMEOUT_MS   Daemon startup wait timeout in ms (default: 20000)
   TG_REQUEST_TIMEOUT_MS   IPC request timeout in ms (default: 120000)

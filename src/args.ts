@@ -12,7 +12,13 @@ export type CommandName =
   | "login"
   | "daemon";
 
-export type ParsedCommand =
+export interface GlobalConnectionFlags {
+  socket?: string;
+  token?: string;
+  noAutostart?: boolean;
+}
+
+export type ParsedCommand = (
   | { kind: "help"; command?: CommandName; json: boolean }
   | { kind: "version"; json: boolean }
   | { kind: "status"; json: boolean; check: boolean; noStart: boolean }
@@ -88,7 +94,9 @@ export type ParsedCommand =
       kind: "daemon";
       json: boolean;
       action: "start" | "stop" | "status";
-    };
+    }
+) &
+  GlobalConnectionFlags;
 
 const COMMAND_ALIASES: Record<string, CommandName> = {
   status: "status",
@@ -290,17 +298,35 @@ const COMMON_FLAGS: Record<string, FlagSpec> = {
   json: { type: "boolean" },
   help: { type: "boolean", alias: "h" },
   version: { type: "boolean", alias: "v" },
+  socket: { type: "string" },
+  token: { type: "string" },
+  "no-autostart": { type: "boolean" },
 };
+
+function mergeConnectionFlags(
+  globalConn: GlobalConnectionFlags,
+  flags: Record<string, string | boolean>,
+): GlobalConnectionFlags {
+  const socket = typeof flags.socket === "string" ? flags.socket : globalConn.socket;
+  const token = typeof flags.token === "string" ? flags.token : globalConn.token;
+  const noAutostart = Boolean(flags["no-autostart"]) || Boolean(globalConn.noAutostart);
+  return {
+    ...(socket !== undefined ? { socket } : {}),
+    ...(token !== undefined ? { token } : {}),
+    ...(noAutostart ? { noAutostart: true } : {}),
+  };
+}
 
 export function parseCliArgs(argv: string[]): ParsedCommand {
   if (argv.length === 0) {
     return { kind: "help", json: false };
   }
 
-  // Extract global flags before the subcommand so `tg --json list-chats` works seamlessly.
+  // Extract global flags before the subcommand so `tg --json --socket ... list-chats` works seamlessly.
   let jsonGlobal = false;
   let helpRequested = false;
   let versionRequested = false;
+  const globalConn: GlobalConnectionFlags = {};
   let commandIndex = -1;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -316,6 +342,26 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
     }
     if (token === "--version" || token === "-v") {
       versionRequested = true;
+      continue;
+    }
+    if (token === "--no-autostart") {
+      globalConn.noAutostart = true;
+      continue;
+    }
+    if (token === "--socket" || token.startsWith("--socket=")) {
+      const value = token.startsWith("--socket=") ? token.slice("--socket=".length) : argv[++i];
+      if (value === undefined) {
+        throw new AppError("USAGE_ERROR", "Option --socket requires a value.", ExitCode.USAGE);
+      }
+      globalConn.socket = value;
+      continue;
+    }
+    if (token === "--token" || token.startsWith("--token=")) {
+      const value = token.startsWith("--token=") ? token.slice("--token=".length) : argv[++i];
+      if (value === undefined) {
+        throw new AppError("USAGE_ERROR", "Option --token requires a value.", ExitCode.USAGE);
+      }
+      globalConn.token = value;
       continue;
     }
     if (!token.startsWith("-")) {
@@ -373,6 +419,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         json: jsonGlobal || Boolean(flags.json),
         check: Boolean(flags.check || flags.ping),
         noStart: Boolean(flags["no-start"]),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -406,6 +453,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         query: typeof flags.query === "string" ? flags.query : undefined,
         archived: Boolean(flags.archived),
         unread: Boolean(flags.unread),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -446,6 +494,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         ids: parseIdList(flags.id),
         reverse: Boolean(flags.reverse),
         markRead: Boolean(flags["mark-read"]),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -483,6 +532,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         from: typeof flags.from === "string" ? flags.from : undefined,
         before: parseIntFlag(flags.before, "before", 1),
         filter: filterRaw as SearchMediaFilter | undefined,
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -522,6 +572,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         parseMode: parseParseMode(flags["parse-mode"]),
         silent: Boolean(flags.silent),
         noPreview: Boolean(flags["no-preview"]),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -559,6 +610,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         forceDocument: Boolean(flags.document || flags["force-document"]),
         voice: Boolean(flags.voice),
         silent: Boolean(flags.silent),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -595,6 +647,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         messageId,
         outputPath: typeof flags.out === "string" ? flags.out : undefined,
         overwrite: Boolean(flags.overwrite),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -612,6 +665,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         json: jsonGlobal || Boolean(flags.json),
         phone: typeof flags.phone === "string" ? flags.phone : undefined,
         force: Boolean(flags.force),
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
 
@@ -628,6 +682,7 @@ export function parseCliArgs(argv: string[]): ParsedCommand {
         kind: "daemon",
         json: jsonGlobal || Boolean(flags.json),
         action,
+        ...mergeConnectionFlags(globalConn, flags),
       };
     }
   }

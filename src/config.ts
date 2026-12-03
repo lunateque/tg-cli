@@ -32,6 +32,25 @@ export interface RuntimeConfig {
   requestTimeoutMs: number;
 }
 
+export interface ClientTargetOptions {
+  socket?: string;
+  token?: string;
+  noAutostart?: boolean;
+}
+
+export type ClientConnectionTarget =
+  | {
+      mode: "external";
+      socketPath: string;
+      token: string;
+      requestTimeoutMs: number;
+    }
+  | {
+      mode: "managed";
+      config: RuntimeConfig;
+      noAutostart: boolean;
+    };
+
 export function expandHome(filePath: string, home: string = homedir()): string {
   if (filePath === "~") {
     return home;
@@ -220,5 +239,45 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     idleTimeoutMs,
     connectTimeoutMs,
     requestTimeoutMs,
+  };
+}
+
+export function resolveClientTarget(
+  env: NodeJS.ProcessEnv = process.env,
+  options: ClientTargetOptions = {},
+): ClientConnectionTarget {
+  const explicitSocket = options.socket?.trim();
+  const explicitToken = options.token?.trim();
+  const envToken = env.TG_DAEMON_TOKEN?.trim();
+  const externalFlag = env.TG_EXTERNAL_DAEMON === "1" || env.TG_EXTERNAL_DAEMON === "true";
+
+  const isExternal = Boolean(explicitSocket || explicitToken || envToken || externalFlag);
+  if (isExternal) {
+    const socketPath = explicitSocket || env.TG_SOCKET_PATH?.trim();
+    if (!socketPath) {
+      throw new AppError(
+        "CONFIG_ERROR",
+        "External daemon mode requires --socket or TG_SOCKET_PATH.",
+        ExitCode.USAGE,
+      );
+    }
+    const requestTimeoutMs = parsePositiveInt(
+      env.TG_REQUEST_TIMEOUT_MS,
+      DEFAULT_REQUEST_TIMEOUT_MS,
+      "TG_REQUEST_TIMEOUT_MS",
+      1000,
+    );
+    return {
+      mode: "external",
+      socketPath,
+      token: explicitToken ?? envToken ?? "",
+      requestTimeoutMs,
+    };
+  }
+
+  return {
+    mode: "managed",
+    config: loadRuntimeConfig(env),
+    noAutostart: Boolean(options.noAutostart),
   };
 }

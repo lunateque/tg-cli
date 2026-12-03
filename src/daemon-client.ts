@@ -2,7 +2,13 @@ import { spawn } from "node:child_process";
 import { open, readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { RuntimeConfig } from "./config.js";
+import {
+  type ClientConnectionTarget,
+  type ClientTargetOptions,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  type RuntimeConfig,
+  resolveClientTarget,
+} from "./config.js";
 import { AppError, ExitCode, sanitizeErrorMessage } from "./errors.js";
 import {
   ensurePrivateDir,
@@ -12,7 +18,26 @@ import {
   removeFileQuietly,
   sendIpcRequest,
 } from "./ipc.js";
-import type { DaemonStateFile, RpcMethod, RpcMethodMap, StatusResult } from "./protocol.js";
+import type {
+  DaemonStateFile,
+  DownloadParams,
+  DownloadResult,
+  ListChatsParams,
+  ListChatsResult,
+  ReadParams,
+  ReadResult,
+  RpcMethod,
+  RpcMethodMap,
+  SearchParams,
+  SearchResult,
+  SendFileParams,
+  SendFileResult,
+  SendParams,
+  SendResult,
+  ShutdownResult,
+  StatusParams,
+  StatusResult,
+} from "./protocol.js";
 import { VERSION } from "./version.js";
 
 const POLL_INTERVAL_MS = 25;
@@ -26,6 +51,19 @@ function isDaemonConnectionFailure(err: unknown): boolean {
     return false;
   }
   return err.code === "IPC_ERROR" || err.code === "UNAUTHORIZED_IPC";
+}
+
+function formatExternalConnectionError(socketPath: string, err: unknown): never {
+  if (err instanceof AppError && err.code === "IPC_ERROR") {
+    const errno = typeof err.details?.errno === "string" ? ` (${err.details.errno})` : "";
+    throw new AppError(
+      "DAEMON_ERROR",
+      `External daemon is not reachable at ${socketPath}${errno}. Start the external daemon or check --socket / TG_SOCKET_PATH.`,
+      ExitCode.DAEMON,
+      err.details,
+    );
+  }
+  throw err;
 }
 
 async function readLastLogLine(logFilePath: string): Promise<string | null> {
@@ -235,6 +273,58 @@ export async function invokeDaemon<M extends RpcMethod>(
   return sendIpcRequest(started.socketPath, started.token, method, params, config.requestTimeoutMs);
 }
 
+export async function invokeTarget<M extends RpcMethod>(
+  target: ClientConnectionTarget,
+  method: M,
+  params: RpcMethodMap[M]["params"],
+): Promise<RpcMethodMap[M]["result"]> {
+  if (target.mode === "external") {
+    try {
+      return await sendIpcRequest(
+        target.socketPath,
+        target.token,
+        method,
+        params,
+        target.requestTimeoutMs,
+      );
+    } catch (err) {
+      formatExternalConnectionError(target.socketPath, err);
+    }
+  }
+
+  if (target.noAutostart) {
+    const existing = await readStateFile(target.config.paths.stateFilePath);
+    if (!existing || !isProcessAlive(existing.pid)) {
+      throw new AppError(
+        "DAEMON_ERROR",
+        "Telegram daemon is not running (auto-start disabled via --no-autostart). Start it with `tg daemon start`.",
+        ExitCode.DAEMON,
+      );
+    }
+    try {
+      return await sendIpcRequest(
+        existing.socketPath,
+        existing.token,
+        method,
+        params,
+        target.config.requestTimeoutMs,
+      );
+    } catch (err) {
+      if (err instanceof AppError && err.code === "IPC_ERROR") {
+        throw new AppError(
+          "DAEMON_ERROR",
+          `Telegram daemon is not reachable (auto-start disabled via --no-autostart): ${err.message}`,
+          ExitCode.DAEMON,
+          err.details,
+        );
+      }
+      throw err;
+    }
+  }
+
+  return invokeDaemon(target.config, method, params);
+}
+
 export async function peekDaemonStatus(config: RuntimeConfig): Promise<StatusResult> {
   const notRunning: StatusResult = {
     running: false,
@@ -259,6 +349,40 @@ export async function peekDaemonStatus(config: RuntimeConfig): Promise<StatusRes
   } catch {
     return notRunning;
   }
+}
+
+export async function peekTargetStatus(target: ClientConnectionTarget): Promise<StatusResult> {
+  if (target.mode === "external") {
+    const notRunning: StatusResult = {
+      running: false,
+      connected: false,
+      pid: null,
+      version: VERSION,
+      uptimeMs: null,
+      idleTimeoutMs: 0,
+      idleRemainingMs: null,
+      socketPath: target.socketPath,
+      sessionPath: "",
+      user: null,
+    };
+
+    try {
+      return await sendIpcRequest(
+        target.socketPath,
+        target.token,
+        "status",
+        { check: false },
+        Math.min(target.requestTimeoutMs, 5000),
+      );
+    } catch (err) {
+      if (err instanceof AppError && err.code === "UNAUTHORIZED_IPC") {
+        throw err;
+      }
+      return notRunning;
+    }
+  }
+
+  return peekDaemonStatus(target.config);
 }
 
 export async function stopDaemon(
@@ -301,4 +425,73 @@ export async function stopDaemon(
   }
 
   return { stopped: true, pid: state.pid };
+}
+
+export async function stopTargetDaemon(
+  target: ClientConnectionTarget,
+): Promise<{ stopped: boolean; pid: number | null }> {
+  if (target.mode === "external") {
+    const res = await invokeTarget(target, "shutdown", {});
+    return { stopped: res.stopped, pid: res.pid };
+  }
+  return stopDaemon(target.config);
+}
+
+export interface CreateTgClientOptions extends ClientTargetOptions {
+  /** Direct external daemon socket/pipe path (shorthand for `socket`). */
+  socketPath?: string;
+  requestTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  target?: ClientConnectionTarget;
+}
+
+export interface TgClient {
+  readonly target: ClientConnectionTarget;
+  call<M extends RpcMethod>(
+    method: M,
+    params: RpcMethodMap[M]["params"],
+  ): Promise<RpcMethodMap[M]["result"]>;
+  status(params?: StatusParams): Promise<StatusResult>;
+  listChats(params?: ListChatsParams): Promise<ListChatsResult>;
+  read(params: ReadParams): Promise<ReadResult>;
+  search(params: SearchParams): Promise<SearchResult>;
+  send(params: SendParams): Promise<SendResult>;
+  sendFile(params: SendFileParams): Promise<SendFileResult>;
+  download(params: DownloadParams): Promise<DownloadResult>;
+  shutdown(): Promise<ShutdownResult>;
+}
+
+export function createTgClient(options: CreateTgClientOptions = {}): TgClient {
+  const target: ClientConnectionTarget =
+    options.target ??
+    (options.socketPath
+      ? {
+          mode: "external",
+          socketPath: options.socketPath,
+          token: options.token ?? "",
+          requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+        }
+      : resolveClientTarget(options.env ?? process.env, {
+          socket: options.socket,
+          token: options.token,
+          noAutostart: options.noAutostart,
+        }));
+
+  const call = <M extends RpcMethod>(
+    method: M,
+    params: RpcMethodMap[M]["params"],
+  ): Promise<RpcMethodMap[M]["result"]> => invokeTarget(target, method, params);
+
+  return {
+    target,
+    call,
+    status: (params = {}) => call("status", params),
+    listChats: (params = {}) => call("list-chats", params),
+    read: (params) => call("read", params),
+    search: (params) => call("search", params),
+    send: (params) => call("send", params),
+    sendFile: (params) => call("send-file", params),
+    download: (params) => call("download", params),
+    shutdown: () => call("shutdown", {}),
+  };
 }

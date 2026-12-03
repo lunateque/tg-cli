@@ -52,7 +52,9 @@ node dist/cli.js --help
 | `TG_IDLE_TIMEOUT_MS` | No | `600000` | Daemon idle auto-shutdown timeout in ms (10 min) |
 | `TG_CONNECT_TIMEOUT_MS` | No | `20000` | Max wait for daemon startup in ms |
 | `TG_REQUEST_TIMEOUT_MS` | No | `120000` | IPC request timeout in ms |
-| `TG_SOCKET_PATH` | No | auto | Override IPC socket or named pipe path |
+| `TG_SOCKET_PATH` | No | auto | Override IPC socket or named pipe path (required in external daemon mode) |
+| `TG_DAEMON_TOKEN` | No | — | Auth token for an external daemon (enables attach-only mode, no auto-start) |
+| `TG_EXTERNAL_DAEMON` | No | `false` | Set `"1"` or `"true"` to attach to an external daemon without auto-spawning |
 | `TG_STATE_DIR` | No | OS runtime dir | Override directory for daemon state/lock/log files |
 | `TELEGRAM_USE_WSS` | No | `false` | Set `"true"` to connect over port 443 WSS |
 | `TELEGRAM_LOG_LEVEL` | No | `none` | GramJS internal log level (`none\|error\|warn\|info\|debug`) |
@@ -162,6 +164,70 @@ tg daemon start
 tg daemon status --json
 tg daemon stop
 ```
+
+## Embedding & External Daemons
+
+`tg-cli` is split into clean subpath exports so other applications can embed the Telegram RPC handler into an existing daemon or attach the `tg` CLI to an external server (in Node, Rust, Go, etc.):
+
+| Subpath | Contents | Loads GramJS? |
+| --- | --- | --- |
+| `tg-cli/client` | Thin IPC client (`createTgClient`, `invokeTarget`, `sendIpcRequest`, config helpers) | **No** |
+| `tg-cli/server` | `DaemonServer`, `createTgRpcHandler`, `handleNdjsonStream`, `attachToServer` | **No** |
+| `tg-cli/service` | `GramJsTelegramService`, `ITelegramService`, session storage, entity/media helpers | Yes |
+| `tg-cli/protocol` | Wire protocol types, `PROTOCOL_VERSION`, `RPC_METHODS`, `ExitCode` | **No** |
+| `tg-cli` | Combined root entrypoint (backwards-compatible) | Yes |
+
+### 1. Embed into an existing Node/TypeScript daemon
+
+Attach the RPC dispatcher directly to your existing `net.Server` (Unix socket / Windows named pipe) or call `dispatcher.dispatch(req)` from an HTTP/WebSocket route:
+
+```ts
+import { createServer } from "node:net";
+import { attachToServer, createTgRpcHandler } from "tg-cli/server";
+import { GramJsTelegramService, loadAuthConfig } from "tg-cli/service";
+
+const service = new GramJsTelegramService(loadAuthConfig(process.env));
+const dispatcher = createTgRpcHandler({
+  service,
+  token: process.env.MY_DAEMON_TOKEN, // omit if outer transport handles auth
+  allowShutdown: false,               // protect host daemon from `tg daemon stop`
+});
+
+// Option A: expose over an existing net.Server (Unix socket / named pipe)
+const server = createServer();
+const attached = attachToServer(server, dispatcher);
+server.listen("/run/my-app/tg.sock");
+
+// Option B: dispatch directly from HTTP / WS / worker_threads
+const response = await dispatcher.dispatch({
+  id: "req-1",
+  token: process.env.MY_DAEMON_TOKEN,
+  method: "list-chats",
+  params: { limit: 10 },
+});
+```
+
+You can also wire any Node `Duplex` stream via `handleNdjsonStream(stream, dispatcher)`.
+
+### 2. Attach `tg` CLI to an external daemon
+
+Point `tg` at an external daemon without requiring `TELEGRAM_API_ID` / `TELEGRAM_API_HASH`, without a state file, and without auto-spawning `dist/daemon.js`:
+
+```bash
+# Via environment variables
+TG_SOCKET_PATH=/run/my-app/tg.sock TG_DAEMON_TOKEN=secret tg list-chats --json
+
+# Or via CLI flags (usable before or after the subcommand)
+tg --socket /run/my-app/tg.sock --token secret read me -n 5 --json
+
+# External daemon without token auth (e.g. 0600 Unix socket)
+TG_EXTERNAL_DAEMON=1 TG_SOCKET_PATH=/run/my-app/tg.sock tg status --json
+
+# Managed daemon without auto-spawning if stopped
+tg --no-autostart status --json
+```
+
+See [`PROTOCOL.md`](PROTOCOL.md) for the complete NDJSON wire specification if you are implementing a compatible server or client in another language.
 
 ## JSON Output & Exit Codes
 

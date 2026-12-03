@@ -1,4 +1,19 @@
-import type { SerializedError } from "./errors.js";
+import { type ErrorCode, ExitCode, type ExitCodeValue, type SerializedError } from "./errors.js";
+
+export { ExitCode, type ErrorCode, type ExitCodeValue, type SerializedError };
+
+export const PROTOCOL_VERSION = 1;
+export const MAX_IPC_LINE_BYTES = 16 * 1024 * 1024; // 16 MB
+export const RPC_METHODS = [
+  "status",
+  "list-chats",
+  "read",
+  "search",
+  "send",
+  "send-file",
+  "download",
+  "shutdown",
+] as const;
 
 export type ChatType = "user" | "bot" | "group" | "supergroup" | "channel";
 export type ChatTypeFilter = "all" | "user" | "bot" | "group" | "channel";
@@ -200,7 +215,7 @@ export type RpcMethod = keyof RpcMethodMap;
 
 export interface IpcRequest<M extends RpcMethod = RpcMethod> {
   id: string;
-  token: string;
+  token?: string;
   method: M;
   params: RpcMethodMap[M]["params"];
 }

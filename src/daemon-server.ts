@@ -1,24 +1,21 @@
 import { chmod } from "node:fs/promises";
-import { type Server, type Socket, createServer } from "node:net";
+import { type Server, createServer } from "node:net";
 import { dirname } from "node:path";
-import { AppError, ExitCode, normalizeError } from "./errors.js";
+import { AppError, ExitCode } from "./errors.js";
 import {
   ensurePrivateDir,
   generateAuthToken,
   isNamedPipe,
-  readNdjsonLines,
   removeFileQuietly,
-  verifyAuthToken,
   writeStateFileAtomic,
 } from "./ipc.js";
-import type {
-  DaemonStateFile,
-  IpcRequest,
-  IpcResponse,
-  RpcMethod,
-  RpcMethodMap,
-  StatusResult,
-} from "./protocol.js";
+import type { DaemonStateFile } from "./protocol.js";
+import {
+  type AttachedServerHandle,
+  type TgRpcDispatcher,
+  attachToServer,
+  createTgRpcHandler,
+} from "./rpc-handler.js";
 import type { ITelegramService } from "./telegram-service.js";
 import { VERSION } from "./version.js";
 
@@ -29,6 +26,7 @@ export interface DaemonServerOptions {
   idleTimeoutMs: number;
   service: ITelegramService;
   token?: string;
+  allowShutdown?: boolean;
   onShutdown?: (reason: "idle" | "rpc" | "signal" | "manual") => void;
 }
 
@@ -40,9 +38,10 @@ export class DaemonServer {
   private readonly service: ITelegramService;
   private readonly token: string;
   private readonly onShutdown?: (reason: "idle" | "rpc" | "signal" | "manual") => void;
+  private readonly dispatcher: TgRpcDispatcher;
 
   private server: Server | null = null;
-  private readonly sockets = new Set<Socket>();
+  private attached: AttachedServerHandle | null = null;
   private startedAt = 0;
   private lastActivityAt = 0;
   private activeRequests = 0;
@@ -58,6 +57,36 @@ export class DaemonServer {
     this.service = options.service;
     this.token = options.token ?? generateAuthToken();
     this.onShutdown = options.onShutdown;
+
+    this.dispatcher = createTgRpcHandler({
+      service: this.service,
+      token: this.token,
+      allowShutdown: options.allowShutdown ?? true,
+      onShutdown: () => this.stop("rpc"),
+      getStatusMetadata: () => {
+        const now = Date.now();
+        return {
+          pid: process.pid,
+          startedAt: this.startedAt,
+          idleTimeoutMs: this.idleTimeoutMs,
+          idleRemainingMs: Math.max(0, this.idleTimeoutMs - (now - this.lastActivityAt)),
+          socketPath: this.socketPath,
+          sessionPath: this.sessionPath,
+          version: VERSION,
+        };
+      },
+      onActivity: (event) => {
+        if (event.phase === "start") {
+          this.activeRequests += 1;
+          this.lastActivityAt = Date.now();
+          this.clearIdleTimer();
+        } else {
+          this.activeRequests = Math.max(0, this.activeRequests - 1);
+          this.lastActivityAt = Date.now();
+          this.armIdleTimer();
+        }
+      },
+    });
   }
 
   get authToken(): string {
@@ -66,6 +95,10 @@ export class DaemonServer {
 
   get isRunning(): boolean {
     return this.server !== null && !this.stopping;
+  }
+
+  get rpcHandler(): TgRpcDispatcher {
+    return this.dispatcher;
   }
 
   async start(): Promise<DaemonStateFile> {
@@ -79,23 +112,27 @@ export class DaemonServer {
       await removeFileQuietly(this.socketPath);
     }
 
-    const server = createServer((socket) => {
-      this.handleConnection(socket);
-    });
+    const server = createServer();
+    const attached = attachToServer(server, this.dispatcher);
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.removeListener("listening", onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        server.removeListener("error", onError);
-        resolve();
-      };
-      server.once("error", onError);
-      server.once("listening", onListening);
-      server.listen(this.socketPath);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.removeListener("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.removeListener("error", onError);
+          resolve();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(this.socketPath);
+      });
+    } catch (err) {
+      attached.detach();
+      throw err;
+    }
 
     if (!isNamedPipe(this.socketPath) && process.platform !== "win32") {
       try {
@@ -106,6 +143,7 @@ export class DaemonServer {
     }
 
     this.server = server;
+    this.attached = attached;
     this.startedAt = Date.now();
     this.lastActivityAt = this.startedAt;
 
@@ -131,10 +169,11 @@ export class DaemonServer {
     this.clearIdleTimer();
 
     this.stopPromise = (async () => {
-      for (const socket of this.sockets) {
-        socket.destroy();
+      if (this.attached) {
+        this.attached.detach();
+        this.attached.closeConnections();
+        this.attached = null;
       }
-      this.sockets.clear();
 
       if (this.server) {
         const srv = this.server;
@@ -176,142 +215,5 @@ export class DaemonServer {
         this.armIdleTimer();
       }
     }, remaining);
-  }
-
-  private handleConnection(socket: Socket): void {
-    this.sockets.add(socket);
-    socket.on("close", () => {
-      this.sockets.delete(socket);
-    });
-    socket.on("error", () => {
-      this.sockets.delete(socket);
-    });
-
-    readNdjsonLines(
-      socket,
-      (line) => {
-        void this.handleLine(socket, line);
-      },
-      () => {
-        const err = new AppError(
-          "IPC_ERROR",
-          "Request exceeded maximum IPC message size.",
-          ExitCode.DAEMON,
-        );
-        this.writeResponse(socket, { id: "unknown", ok: false, error: err.toJSON() });
-        socket.end();
-      },
-    );
-  }
-
-  private writeResponse(socket: Socket, response: IpcResponse, afterWrite?: () => void): void {
-    if (socket.destroyed || !socket.writable) {
-      afterWrite?.();
-      return;
-    }
-    socket.write(`${JSON.stringify(response)}\n`, "utf8", () => {
-      afterWrite?.();
-    });
-  }
-
-  private async handleLine(socket: Socket, line: string): Promise<void> {
-    let parsed: Partial<IpcRequest>;
-    try {
-      parsed = JSON.parse(line) as Partial<IpcRequest>;
-    } catch {
-      const err = new AppError("IPC_ERROR", "Malformed JSON IPC request.", ExitCode.DAEMON);
-      this.writeResponse(socket, { id: "unknown", ok: false, error: err.toJSON() });
-      return;
-    }
-
-    const requestId = typeof parsed.id === "string" ? parsed.id : "unknown";
-
-    if (!verifyAuthToken(parsed.token, this.token)) {
-      const err = new AppError(
-        "UNAUTHORIZED_IPC",
-        "Invalid daemon IPC auth token.",
-        ExitCode.DAEMON,
-      );
-      this.writeResponse(socket, { id: requestId, ok: false, error: err.toJSON() });
-      socket.end();
-      return;
-    }
-
-    if (typeof parsed.method !== "string") {
-      const err = new AppError("USAGE_ERROR", "Missing RPC method.", ExitCode.USAGE);
-      this.writeResponse(socket, { id: requestId, ok: false, error: err.toJSON() });
-      return;
-    }
-
-    const method = parsed.method as RpcMethod;
-    const params = (parsed.params ?? {}) as Record<string, unknown>;
-
-    if (method === "shutdown") {
-      const response: IpcResponse<RpcMethodMap["shutdown"]["result"]> = {
-        id: requestId,
-        ok: true,
-        result: { stopped: true, pid: process.pid },
-      };
-      this.writeResponse(socket, response, () => {
-        socket.end();
-        setImmediate(() => {
-          void this.stop("rpc");
-        });
-      });
-      return;
-    }
-
-    this.activeRequests += 1;
-    this.lastActivityAt = Date.now();
-    this.clearIdleTimer();
-
-    try {
-      const result = await this.dispatch(method, params);
-      this.writeResponse(socket, { id: requestId, ok: true, result });
-    } catch (err) {
-      const normalized = normalizeError(err);
-      this.writeResponse(socket, { id: requestId, ok: false, error: normalized.toJSON() });
-    } finally {
-      this.activeRequests = Math.max(0, this.activeRequests - 1);
-      this.lastActivityAt = Date.now();
-      this.armIdleTimer();
-    }
-  }
-
-  private async dispatch(method: RpcMethod, params: Record<string, unknown>): Promise<unknown> {
-    switch (method) {
-      case "status": {
-        const statusParams = params as RpcMethodMap["status"]["params"];
-        const tgStatus = await this.service.status(statusParams);
-        const now = Date.now();
-        const result: StatusResult = {
-          running: true,
-          connected: tgStatus.connected,
-          pid: process.pid,
-          version: VERSION,
-          uptimeMs: now - this.startedAt,
-          idleTimeoutMs: this.idleTimeoutMs,
-          idleRemainingMs: Math.max(0, this.idleTimeoutMs - (now - this.lastActivityAt)),
-          socketPath: this.socketPath,
-          sessionPath: this.sessionPath,
-          user: tgStatus.user,
-        };
-        return result;
-      }
-      case "list-chats":
-        return this.service.listChats(params as unknown as RpcMethodMap["list-chats"]["params"]);
-      case "read":
-        return this.service.read(params as unknown as RpcMethodMap["read"]["params"]);
-      case "search":
-        return this.service.search(params as unknown as RpcMethodMap["search"]["params"]);
-      case "send":
-        return this.service.send(params as unknown as RpcMethodMap["send"]["params"]);
-      case "send-file":
-        return this.service.sendFile(params as unknown as RpcMethodMap["send-file"]["params"]);
-      case "download":
-        return this.service.download(params as unknown as RpcMethodMap["download"]["params"]);
-      default:
-        throw new AppError("USAGE_ERROR", `Unknown RPC method: ${String(method)}`, ExitCode.USAGE);
-    }
   }
 }

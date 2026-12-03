@@ -2,9 +2,9 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseCliArgs } from "./args.js";
-import { loadAuthConfig, loadRuntimeConfig } from "./config.js";
-import { invokeDaemon, peekDaemonStatus, stopDaemon } from "./daemon-client.js";
+import { type GlobalConnectionFlags, parseCliArgs } from "./args.js";
+import { loadAuthConfig, loadRuntimeConfig, resolveClientTarget } from "./config.js";
+import { invokeTarget, peekTargetStatus, stopDaemon, stopTargetDaemon } from "./daemon-client.js";
 import { AppError, ExitCode, normalizeError } from "./errors.js";
 import {
   formatDownloadText,
@@ -34,6 +34,14 @@ function writeOut(text: string): void {
 
 function writeJson(data: unknown): void {
   process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+}
+
+function getTarget(conn: GlobalConnectionFlags) {
+  return resolveClientTarget(process.env, {
+    socket: conn.socket,
+    token: conn.token,
+    noAutostart: conn.noAutostart,
+  });
 }
 
 export async function runCli(argv: string[]): Promise<number> {
@@ -71,7 +79,7 @@ export async function runCli(argv: string[]): Promise<number> {
           force: cmd.force,
         });
         if (!result.reusedExisting) {
-          // Restart daemon cleanly on next invocation so it picks up the new session file.
+          // Restart managed daemon cleanly on next invocation so it picks up the new session file.
           await stopDaemon(runtimeConfig).catch(() => {});
         }
         if (cmd.json) {
@@ -83,9 +91,9 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "daemon": {
-        const config = loadRuntimeConfig(process.env);
+        const target = getTarget(cmd);
         if (cmd.action === "status") {
-          const result = await peekDaemonStatus(config);
+          const result = await peekTargetStatus(target);
           if (cmd.json) {
             writeJson(result);
           } else {
@@ -94,7 +102,7 @@ export async function runCli(argv: string[]): Promise<number> {
           return ExitCode.OK;
         }
         if (cmd.action === "stop") {
-          const result = await stopDaemon(config);
+          const result = await stopTargetDaemon(target);
           if (cmd.json) {
             writeJson(result);
           } else {
@@ -105,7 +113,21 @@ export async function runCli(argv: string[]): Promise<number> {
           return ExitCode.OK;
         }
         // daemon start
-        const result = await invokeDaemon(config, "status", { check: false });
+        if (target.mode === "external") {
+          throw new AppError(
+            "USAGE_ERROR",
+            "Cannot start an external daemon from tg CLI. Start the external daemon directly.",
+            ExitCode.USAGE,
+          );
+        }
+        if (target.noAutostart) {
+          throw new AppError(
+            "USAGE_ERROR",
+            "Cannot combine `tg daemon start` with `--no-autostart`.",
+            ExitCode.USAGE,
+          );
+        }
+        const result = await invokeTarget(target, "status", { check: false });
         if (cmd.json) {
           writeJson(result);
         } else {
@@ -115,10 +137,10 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "status": {
-        const config = loadRuntimeConfig(process.env);
+        const target = getTarget(cmd);
         const result = cmd.noStart
-          ? await peekDaemonStatus(config)
-          : await invokeDaemon(config, "status", { check: cmd.check });
+          ? await peekTargetStatus(target)
+          : await invokeTarget(target, "status", { check: cmd.check });
         if (cmd.json) {
           writeJson(result);
         } else {
@@ -128,8 +150,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "list-chats": {
-        const config = loadRuntimeConfig(process.env);
-        const result = await invokeDaemon(config, "list-chats", {
+        const target = getTarget(cmd);
+        const result = await invokeTarget(target, "list-chats", {
           limit: cmd.limit,
           offset: cmd.offset,
           type: cmd.type,
@@ -146,8 +168,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "read": {
-        const config = loadRuntimeConfig(process.env);
-        const result = await invokeDaemon(config, "read", {
+        const target = getTarget(cmd);
+        const result = await invokeTarget(target, "read", {
           chat: cmd.chat,
           limit: cmd.limit,
           before: cmd.before,
@@ -165,8 +187,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "search": {
-        const config = loadRuntimeConfig(process.env);
-        const result = await invokeDaemon(config, "search", {
+        const target = getTarget(cmd);
+        const result = await invokeTarget(target, "search", {
           query: cmd.query,
           chat: cmd.chat,
           limit: cmd.limit,
@@ -183,7 +205,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "send": {
-        const config = loadRuntimeConfig(process.env);
+        const target = getTarget(cmd);
         let text = cmd.text ?? "";
         if (cmd.stdin) {
           text = (await readStdinText()).replace(/\r?\n$/, "");
@@ -191,7 +213,7 @@ export async function runCli(argv: string[]): Promise<number> {
         if (!text.trim()) {
           throw new AppError("USAGE_ERROR", "Message text cannot be empty.", ExitCode.USAGE);
         }
-        const result = await invokeDaemon(config, "send", {
+        const result = await invokeTarget(target, "send", {
           chat: cmd.chat,
           text,
           replyTo: cmd.replyTo,
@@ -208,9 +230,9 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "send-file": {
-        const config = loadRuntimeConfig(process.env);
+        const target = getTarget(cmd);
         const absFilePath = resolve(process.cwd(), cmd.filePath);
-        const result = await invokeDaemon(config, "send-file", {
+        const result = await invokeTarget(target, "send-file", {
           chat: cmd.chat,
           filePath: absFilePath,
           caption: cmd.caption,
@@ -229,8 +251,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case "download": {
-        const config = loadRuntimeConfig(process.env);
-        const result = await invokeDaemon(config, "download", {
+        const target = getTarget(cmd);
+        const result = await invokeTarget(target, "download", {
           chat: cmd.chat,
           messageId: cmd.messageId,
           outputPath: cmd.outputPath,

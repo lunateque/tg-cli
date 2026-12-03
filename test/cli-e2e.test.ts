@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { ExitCode } from "../src/errors.js";
+import { isProcessAlive } from "../src/ipc.js";
 
 const CLI_ENTRY = resolve("src/cli.ts");
 const MOCK_DAEMON = resolve("test/fixtures/mock-daemon.ts");
@@ -160,10 +161,15 @@ describe("CLI end-to-end with auto-starting background daemon", () => {
     try {
       const res = await runCliProc(["status", "--json"], env);
       assert.equal(res.code, ExitCode.OK, res.stderr);
-      assert.equal(JSON.parse(res.stdout).running, true);
+      const started = JSON.parse(res.stdout) as { running: boolean; pid: number };
+      assert.equal(started.running, true);
 
-      // Wait for idle auto-shutdown
-      await new Promise((r) => setTimeout(r, 900));
+      // Poll PID liveness without sending IPC traffic (which would reset the idle timer).
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && isProcessAlive(started.pid)) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(isProcessAlive(started.pid), false);
 
       const after = await runCliProc(["daemon", "status", "--json"], env);
       assert.equal(after.code, ExitCode.OK);

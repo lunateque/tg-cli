@@ -157,6 +157,7 @@ export class DaemonServer {
     };
 
     await writeStateFileAtomic(this.stateFilePath, state);
+    this.lastActivityAt = Date.now();
     this.armIdleTimer();
     return state;
   }

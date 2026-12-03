@@ -152,8 +152,11 @@ describe("DaemonServer IPC", () => {
       const stopped = await sendIpcRequest(socketPath, state.token, "shutdown", {}, 5000);
       assert.equal(stopped.stopped, true);
 
-      // Wait briefly for stop cleanup
-      await new Promise((r) => setTimeout(r, 100));
+      // Wait for graceful shutdown cleanup to complete
+      const stopDeadline = Date.now() + 2000;
+      while ((daemon.isRunning || service.disconnectCalls === 0) && Date.now() < stopDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       assert.equal(daemon.isRunning, false);
       assert.equal(service.disconnectCalls, 1);
       assert.equal(await readStateFile(stateFilePath), null);
@@ -171,8 +174,8 @@ describe("DaemonServer IPC", () => {
 
     const service = createMockService({
       async send(params) {
-        // Deliberately longer than idleTimeoutMs (180ms) to verify idle timer pauses during RPC.
-        await new Promise((r) => setTimeout(r, 320));
+        // Deliberately longer than idleTimeoutMs (500ms) to verify idle timer pauses during RPC.
+        await new Promise((r) => setTimeout(r, 750));
         return {
           chatId: "999",
           chatTitle: "Saved Messages",
@@ -187,7 +190,7 @@ describe("DaemonServer IPC", () => {
       socketPath,
       stateFilePath,
       sessionPath: join(dir, "session"),
-      idleTimeoutMs: 180,
+      idleTimeoutMs: 500,
       service,
       onShutdown: (reason) => {
         shutdownReason = reason;
@@ -208,8 +211,11 @@ describe("DaemonServer IPC", () => {
       assert.equal(sent.messageId, 77);
       assert.equal(daemon.isRunning, true);
 
-      // Now stay idle past 180ms and verify auto-shutdown triggers.
-      await new Promise((r) => setTimeout(r, 350));
+      // Now stay idle past 500ms and verify auto-shutdown completes.
+      const idleDeadline = Date.now() + 3000;
+      while (shutdownReason === null && Date.now() < idleDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       assert.equal(daemon.isRunning, false);
       assert.equal(shutdownReason, "idle");
       assert.equal(service.disconnectCalls, 1);
